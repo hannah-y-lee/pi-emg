@@ -1,0 +1,70 @@
+# @package _global_
+defaults:
+  - /pose_module: pose_stateful
+  - /pose_module/decoder: lstm_scale1e-2
+  - /network: tds
+  - _self_
+
+# Algorithm settings
+provide_initial_pos: False  # Task-specific overrides below
+pose_module:
+  predict_vel: True
+  state_condition: True
+  learn_initial_pos: True
+  initial_pos_init: 0.0
+
+tasks:
+  - name: tracking
+    provide_initial_pos: True
+    initial_pos_dropout_prob: 0.0
+    reset_decoder_state: False
+    constant_prev_state: False
+    task_weight: 0.75
+    pos_for_first_t: false
+    num_position_steps: 0
+  - name: regression
+    provide_initial_pos: False
+    initial_pos_dropout_prob: 0.0
+    reset_decoder_state: False
+    constant_prev_state: False
+    task_weight: 0.25
+    pos_for_first_t: true
+    num_position_steps: 500
+
+# Hyperparameters
+optimizer:
+  lr: 1e-3
+datamodule:
+  window_length: 5790
+  val_test_window_length: 11_790
+trainer:
+  gradient_clip_val: 1
+  max_epochs: 150
+
+lr_scheduler:
+  scheduler:
+    _target_: emg2pose.schedulers.build_linear_warmup_cosine_scheduler
+    warmup_epochs: 10
+    max_epochs: 150
+    start_lr: 1e-8
+    peak_lr: 1e-3
+    end_lr: 1e-6
+  interval: epoch
+  frequency: 1
+
+monitor_metric: val_regression_loss
+monitor_mode: min
+
+callbacks:
+  - _target_: pytorch_lightning.callbacks.LearningRateMonitor
+  - _target_: pytorch_lightning.callbacks.ModelCheckpoint
+    monitor: val_regression_loss
+    mode: min
+    filename: "regression-{epoch:03d}-{val_regression_loss:.4f}"
+    save_top_k: 1
+    save_last: True
+  - _target_: pytorch_lightning.callbacks.ModelCheckpoint
+    monitor: val_tracking_loss
+    mode: min
+    filename: "tracking-{epoch:03d}-{val_tracking_loss:.4f}"
+    save_top_k: 1

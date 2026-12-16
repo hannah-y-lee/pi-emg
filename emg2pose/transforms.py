@@ -7,7 +7,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Sequence as TypingSequence, TypeVar
 
 import numpy as np
 import torch
@@ -72,3 +72,39 @@ class Compose:
         for transform in self.transforms:
             data = transform(data)
         return data
+
+
+@dataclass
+class ElectrodeDropout:
+    """Randomly zero out entire electrode channels with varying drop probabilities."""
+
+    drop_probs: TypingSequence[float] = (0.0, 0.5, 0.75)
+    mode_override: int | None = None
+
+    def __post_init__(self) -> None:
+        if len(self.drop_probs) == 0:
+            raise ValueError("drop_probs must contain at least one probability.")
+        for prob in self.drop_probs:
+            if prob < 0 or prob > 1:
+                raise ValueError(f"drop probability {prob} must be in [0, 1].")
+        if self.mode_override is not None:
+            if not 0 <= self.mode_override < len(self.drop_probs):
+                raise ValueError("mode_override must index drop_probs.")
+
+    def _choose_mode(self, device: torch.device) -> float:
+        if self.mode_override is not None:
+            return float(self.drop_probs[self.mode_override])
+        idx = torch.randint(len(self.drop_probs), (1,), device=device).item()
+        return float(self.drop_probs[idx])
+
+    def __call__(self, data: torch.Tensor) -> torch.Tensor:
+        if data.numel() == 0:
+            return data
+        prob = self._choose_mode(data.device)
+        if prob <= 0:
+            return data
+        C = data.shape[-1]
+        keep_mask = (torch.rand(C, device=data.device) > prob).to(data.dtype)
+        if keep_mask.sum() == 0:
+            keep_mask[torch.randint(C, (1,), device=data.device)] = 1
+        return data * keep_mask

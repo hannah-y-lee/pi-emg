@@ -1,0 +1,7 @@
+_target_: emg2pose.pose_modules.StatePoseModule
+predict_vel: False
+state_condition: True
+teacher_forcing: True
+n_decoder_resets: null
+
+network: ${network}

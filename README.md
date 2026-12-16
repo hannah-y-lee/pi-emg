@@ -1,200 +1,194 @@
-# emg2pose
+# Revisiting emg2pose: Training and Evaluation Code
 
-[ [`Paper`](https://arxiv.org/abs/2412.02725) ] [ [`Dataset`](https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_dataset.tar) ] [ [`Blog`](https://ai.meta.com/blog/open-sourcing-surface-electromyography-datasets-neurips-2024/) ] [ [`BibTeX`](#citing-emg2pose) ]
+This repository contains code for our paper revisiting output parameterization, multitask training, autoregressive feedback, and causal filtering for streaming-compatible hand-pose estimation on the public Meta emg2pose benchmark.
 
-A dataset of Surface electromyography (sEMG) recordings paired with ground-truth, motion-capture recordings of the hands. Data loading, baseline model training, and baseline model evaluation code are provided.
+This is not a release of the emg2pose dataset. The dataset and original Meta checkpoints should be obtained from the public emg2pose release. This codebase builds on Meta's emg2pose implementation and adds the experiment configurations, model variants, and evaluation scripts used in our paper.
 
-<p align="center">
-  <img src="https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_overview.png" alt="EMG2Pose Overview" width="75%">
-</p>
+The release supports:
 
+- training position-decoding and velocity-decoding models;
+- training single-task and Tracking/Regression multitask models;
+- evaluating multitask models with and without autoregressive feedback;
+- evaluating Meta's original `emg2pose` and `vemg2pose` checkpoints in the same pipeline;
+- running grouped test-set evaluation under the original `user_stage`, `user`, and `stage` generalization splits;
+- running the adaptive causal low-pass filtering analysis.
 
-## Data
-The entire dataset has $25,253$ HDF5 files, each consisting of time-aligned, 2kHz sEMG and joint angles for a single hand in a single stage. Each stage is ~1 minute. There are $193$ participants, spanning $370$ hours and $29$ stages. `emg2pose.data.Emg2PoseSessionData` offers a programmatic read-only interface into the HDF5 session files.
+## Contents
 
-The full dataset statistics are as follows:
+| Path | Purpose |
+| --- | --- |
+| `emg2pose/train.py` | Hydra entry point for model training and simple validation/test evaluation. |
+| `emg2pose/batch_test_analysis.py` | Batch test evaluation used for the final result tables. |
+| `emg2pose/batch_low_pass_analysis.py` | Adaptive low-pass beta sweep used for the smoothness/accuracy analysis. |
+| `emg2pose/test_analysis.py` | Shared evaluator used by the batch scripts. Users normally call the batch scripts directly. |
+| `config/experiment/` | Experiment configs for our final models and Meta-compatible baselines. |
+| `config/` | Supporting Hydra configs for data loading, networks, optimizers, transforms, and pose modules. |
+| `emg2pose/UmeTrack/` | Forward-kinematics utilities used by landmark-distance metrics. |
 
-<p align="center">
-  <img src="images/dataset_stats.png" alt="Dataset statistics" width="75%">
-</p>
-
-The `metadata.csv` file includes the following information for each HDF5 file:
-
-| Column             | Description |
-|--------------------|-------------|
-| `user`              | Anonymized user ID |
-| `session`           | Recording session (there are multiple stages per recording session) |
-| `stage`             | Name of stage |
-| `side`              | Hand side (`left` or `right`) |
-| `moving_hand`       | Whether the hand is prompted to move during the stage |
-| `held_out_user`     | Whether the user is held out from the training set |
-| `held_out_stage`    | Whether the stage is held out from the training set |
-| `split`             | `train`, `test`, or `val` |
-| `generalization`    | Type of generalization; across user (`user`), stage (`stage`), or across user and stage (`user_stage`) |
 
 ## Setup
 
-### Environment and Dependencies
-
 ```shell
-# Clone the repo, setup environment, and install local package
-# NOTE: the facebookresearch github repo will be available for the camera-ready version
-git clone git@github.com:facebookresearch/emg2pose.git ~/emg2pose
-cd ~/emg2pose
-conda env create -f environment.yml
+cd emg2pose_neurips_release
 
-# Activate the environment
+conda env create -f environment.yml
 conda activate emg2pose
 
-# Install the emg2pose package
 pip install -e .
-
-# Install the UmeTrack package (for forward kinematics and mesh skinning)
 pip install -e emg2pose/UmeTrack
 ```
 
-## Getting Started (Small, Sanity-Check Dataset)
+## Data
 
-The full dataset is $431$ GiB -- which can be cumbersome for a quick start. As a solution, we
-also host a smaller (~ $600$ MiB) version of the dataset which can be downloaded and used to run
-a sanity-check version of the train and eval logic.
+Download the public emg2pose dataset from Meta's release and unpack it outside this repository. The commands below expect a dataset directory containing `metadata.csv` and session HDF5 files:
 
-### (Optional) Download Just the Metadata CSV (5 MiB)
-
-The `emg2pose_metadata.csv` file described above can be downloaded on its own using the following endpoint.
-
-NOTE: this metadata file is also included in each of the dataset downloads
-
-```shell
-# Download (just) the metadata.csv file to ~/emg2pose_metadata.csv
-cd ~ && curl https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_metadata.csv -o emg2pose_metadata.csv
+```text
+/path/to/emg2pose_dataset/
+  metadata.csv
+  <session>.hdf5
+  ...
 ```
 
-### Download a Smaller Version of the Dataset (~600 MiB)
+Pass the dataset location with:
 
 ```shell
-# Download a mini (600 MiB) version of the dataset
-cd ~ && curl "https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_dataset_mini.tar" -o emg2pose_dataset_mini.tar
-
-# Unpack the tar to ~/emg2pose_dataset_mini
-tar -xvf emg2pose_dataset_mini.tar
+data_location=/path/to/emg2pose_dataset
 ```
 
-### Sanity Check Train / Eval
+The evaluation scripts use the `split` and `generalization` columns in `metadata.csv`. Our paper reports results for the original emg2pose generalization conditions: `user_stage`, `user`, and `stage`.
 
-To run a sanity-check training workflow over the small, sanity-check version of the
-dataset, please use the following command.
+## Experiment Configs
 
-This runs training for the `tracking_vemg2pose` experiment for $5$ epochs as a sanity check.
-It also runs evaluation on the validation and test splits -- again as a sanity check.
+The final experiment configs are the `FINAL_*.yaml` files in `config/experiment`, excluding the exploratory `FINAL_5hzdata_*` configs.
 
-```shell
-python -m emg2pose.train \
-train=True \
-eval=True \
-experiment=tracking_vemg2pose \
-trainer.max_epochs=5 \
-data_split=mini_split \
-data_location="${HOME}/emg2pose_dataset_mini"
-```
+| Paper row | Tracking config | Regression config |
+| --- | --- | --- |
+| Pos ST | `FINAL_pos_tracking_lstm_scale1e-1_warmup_cosine150_lr1e-3` | `FINAL_pos_regression_lstm_scale1_warmup_cosine150_lr1e-3` |
+| Vel ST | `FINAL_vel_tracking_lstm_scale1e-2_warmup_cosine150_lr1e-3` | `FINAL_vel_regression_lstm_scale1_warmup_cosine150_lr1e-3` |
+| Pos MT | `FINAL_pos_multitask_tracking_regression_w875_125_lstm_scale1e-1_warmup_cosine150_lr1e-3` | `FINAL_pos_multitask_tracking_regression_w875_125_lstm_scale1e-1_warmup_cosine150_lr1e-3` |
+| Vel MT | `FINAL_vel_multitask_tracking_regression_w875_125_lstm_scale1e-2_warmup_cosine150_lr1e-3` | `FINAL_vel_multitask_tracking_regression_w875_125_lstm_scale1_warmup_cosine150_lr1e-3` |
+| Pos MT -FB | `FINAL_pos_multitask_tracking_regression_w875_125_ablate_feedback_lstm_scale1e-1_warmup_cosine150_lr1e-3` | `FINAL_pos_multitask_tracking_regression_w875_125_ablate_feedback_lstm_scale1e-1_warmup_cosine150_lr1e-3` |
+| Vel MT -FB | `FINAL_vel_multitask_tracking_regression_w875_125_ablate_feedback_lstm_scale1e-2_warmup_cosine150_lr1e-3` | `FINAL_vel_multitask_tracking_regression_w875_125_ablate_feedback_lstm_scale1e-2_warmup_cosine150_lr1e-3` |
 
-## Getting Started (Full Dataset)
+We also include configs for evaluating Meta's original checkpoints under our evaluation scripts:
 
-Above, we provided instructions for working with a smaller version of the dataset as a means
-of sanity checking the main entrypoint (`train.py`). Here, we show how to get started with
-the whole dataset.
+| Model | Config |
+| --- | --- |
+| Salter et al. emg2pose, Tracking | `tracking_emg2pose` |
+| Salter et al. vemg2pose, Tracking | `tracking_vemg2pose` |
+| Salter et al. emg2pose, Regression | `regression_emg2pose` |
+| Salter et al. vemg2pose, Regression | `regression_vemg2pose` |
 
-### Download the Full Dataset (431 GiB)
+Several additional `FINAL_*` configs are included for the output-scale and multitask-weight sweeps described in the paper. The table above lists the final configs used for the main result table.
 
-```shell
-# Download the full (431 GiB) version of the dataset, extract to ~/emg2pose_dataset
-cd ~ && curl https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_dataset.tar -o emg2pose_dataset.tar
+## Training
 
-# Unpack the tar to ~/emg2pose_dataset
-tar -xvf emg2pose_dataset.tar
-```
-
-### Train on the Full Dataset
-
-To launch an example, full training run for the `vemg2pose (tracking)` setting, use the following:
+Train one final model:
 
 ```shell
 python -m emg2pose.train \
-train=True \
-eval=True \
-experiment=tracking_vemg2pose \
-data_location="${HOME}/emg2pose_dataset"
+  train=True \
+  eval=False \
+  experiment=FINAL_pos_tracking_lstm_scale1e-1_warmup_cosine150_lr1e-3 \
+  data_location=/path/to/emg2pose_dataset
 ```
 
-The `experiment` CLI option supports the following experiments (see `config/experiment` files):
-* `tracking_vemg2pose`
-* `regression_vemg2pose`
-* `regression_neuropose`
-
-## Downloading Pre-trained Checkpoints
-
-We provide pre-trained checkpoints (as `.ckpt` files) for the following:
-
-1. vemg2pose (tracking, regression settings)
-2. neuropose (regression setting)
-
-To download and unpack these checkpoints, run the following.
+Train a specific seed:
 
 ```shell
-# Download checkpoints
-cd ~ && curl "https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_model_checkpoints.tar.gz" -o emg2pose_model_checkpoints.tar.gz
-
-# Unpack to ~/emg2pose_model_checkpoints
-tar -xvzf emg2pose_model_checkpoints.tar.gz
-```
-
-## Evaluation / Testing
-
-To run basic evaluation for the validation / test splits, use the following:
-
-Note that the `experiment` option to this script should match the checkpoint's experiment.
-
-```shell
-# Run train.py with train=False to isolate basic evaluation logic
 python -m emg2pose.train \
-train=False \
-eval=True \
-data_location="${HOME}/emg2pose_dataset" \
-experiment=tracking_vemg2pose \
-checkpoint="${HOME}/emg2pose_model_checkpoints/tracking_vemg2pose.ckpt"
+  train=True \
+  eval=False \
+  experiment=FINAL_pos_tracking_lstm_scale1e-1_warmup_cosine150_lr1e-3 \
+  seed=43 \
+  data_location=/path/to/emg2pose_dataset
 ```
 
-To run analyses for different modes of generalization and to generate a `.csv` file with results, use
-the following script.
+Hydra writes runs to `logs/<date>/<time>/`. Checkpoints are saved under `lightning_logs/version_*/checkpoints/`. Multitask runs save task-specific checkpoints such as `tracking-*.ckpt` and `regression-*.ckpt`.
 
-Note that the `experiment` option to this script should match the checkpoint's experiment.
+## Evaluating Final Runs
+
+`emg2pose.batch_test_analysis` is the main grouped test evaluation script used for final model results.
 
 ```shell
-python -m emg2pose.test_analysis \
-data_location="${HOME}/emg2pose_dataset" \
-experiment=tracking_vemg2pose \
-checkpoint="${HOME}/emg2pose_model_checkpoints/tracking_vemg2pose.ckpt"
+python -m emg2pose.batch_test_analysis \
+  logs/2026-03-04/12-00-00 \
+  logs/2026-03-04/13-00-00 \
+  --split test \
+  --batch-size 32 \
+  --window-length 10000
 ```
 
-## Notebook and Visualization
+For each log directory, the script loads the saved Hydra config, finds the latest Lightning checkpoint directory, selects task-specific checkpoints when present, evaluates by `generalization` and `user`, and writes:
 
-Check out the Jupyter Notebook in `notebooks/getting_started.ipynb` for a brief walkthrough of data
-loading, inference, and data visualization.
-
-## License
-
-emg2pose is CC-BY-NC-SA-4.0 licensed, as found in the LICENSE file.
-
-emg2pose is also licensed subject to the licenses of its code dependencies.
-
-UmeTrack is licensed under Attribution-NonCommercial 4.0 International, as found in the emg2pose/UmeTrack/LICENSE and [GitHub](https://github.com/facebookresearch/UmeTrack/blob/main/LICENSE).
-
-## Citing emg2pose
-
+```text
+<task>_results.csv
+<task>_results_summary.csv
 ```
-@inproceedings{salteremg2pose,
-  title={emg2pose: A Large and Diverse Benchmark for Surface Electromyographic Hand Pose Estimation},
-  author={Salter, Sasha and Warren, Richard and Schlager, Collin and Spurr, Adrian and Han, Shangchen and Bhasin, Rohin and Cai, Yujun and Walkington, Peter and Bolarinwa, Anuoluwapo and Wang, Robert and others},
-  booktitle={The Thirty-eight Conference on Neural Information Processing Systems Datasets and Benchmarks Track}
-}
+
+By default, windows with IK failures are skipped. Pass `--include-ik-failures` only if intentionally evaluating those windows.
+
+## Low-Pass Analysis
+
+Use `batch_low_pass_analysis.py` for the adaptive causal low-pass sweep used in the smoothness/accuracy analysis:
+
+```shell
+python -m emg2pose.batch_low_pass_analysis \
+  logs/2026-03-04/12-00-00 \
+  logs/2026-03-04/13-00-00 \
+  --split test \
+  --batch-size 32 \
+  --window-length 10000
 ```
+
+Default beta values:
+
+```text
+0.1 0.2 0.3 0.5 1.0 1.5 2.0 3.0 4.0 5.0 7.5 10.0
+```
+
+Custom sweep:
+
+```shell
+python -m emg2pose.batch_low_pass_analysis \
+  logs/2026-03-04/12-00-00 \
+  --betas 0.1 0.3 1.0 3.0 10.0
+```
+
+Outputs:
+
+```text
+<task>_low_pass_results.csv
+<task>_low_pass_results_summary.csv
+```
+
+Use `--skip-existing` to avoid recomputing low-pass outputs that are already present.
+
+## Evaluating Meta Checkpoints
+
+To evaluate Meta's original checkpoints with this pipeline, use the matching Meta-compatible config:
+
+```shell
+python -m emg2pose.train \
+  train=False \
+  eval=True \
+  experiment=tracking_vemg2pose \
+  data_location=/path/to/emg2pose_dataset \
+  checkpoint=/path/to/tracking_vemg2pose.ckpt
+```
+
+For grouped paper-style CSVs, place the checkpoint in a Hydra log directory with its saved config and run `batch_test_analysis.py` on that log directory.
+
+## Tests
+
+```shell
+pytest emg2pose/tests
+```
+
+## License and Attribution
+
+This release builds on Meta's emg2pose codebase and includes UmeTrack code used for forward kinematics and landmark metrics. See `LICENSE` and `emg2pose/UmeTrack/LICENSE` for license details.
+
+## Citation
+
+Please cite our paper when using this code. Please also cite the original emg2pose benchmark when using the emg2pose dataset or original Meta models.

@@ -5,3 +5,5 @@ datamodule:
   val_test_window_length: 10_000  # 20 sec windows for 2kHz EMG
   padding: [0, 0]
   skip_ik_failures: True
+  normalize_per_session: False
+  session_stats_path: null

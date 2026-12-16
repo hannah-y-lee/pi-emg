@@ -1,0 +1,35 @@
+_target_: emg2pose.networks.TdsNetwork
+
+conv_blocks:
+  - _target_: emg2pose.networks.EmgSpectrogramFrontEnd
+    in_channels: 16
+    n_fft: 64
+    hop_length: 10
+  - _target_: emg2pose.networks.RollingTimeNorm
+    window_size_samples: 1823  # Match previous receptive field in raw samples
+    hop_length: 10
+    warmup: 182
+  - _target_: emg2pose.networks.Conv1dBlock
+    in_channels: 96
+    out_channels: 256
+    kernel_size: 1
+    stride: 1
+
+tds_stages:
+  - _target_: emg2pose.networks.TdsStage
+    in_channels: 256
+    in_conv_kernel_width: 17
+    in_conv_stride: 4
+    num_blocks: 2
+    channels: 16
+    feature_width: 16
+    kernel_width: 9
+  - _target_: emg2pose.networks.TdsStage
+    in_channels: 256
+    in_conv_kernel_width: 9
+    in_conv_stride: 1
+    num_blocks: 2
+    channels: 16
+    feature_width: 16
+    kernel_width: 9
+    out_channels: 64

@@ -1,0 +1,6 @@
+# @package _global_
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1e-4
+  weight_decay: 1e-2
+  exclude_layer_norm_from_weight_decay: true

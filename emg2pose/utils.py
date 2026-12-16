@@ -8,7 +8,9 @@
 import os
 from collections.abc import Iterator
 from typing import Any
+import json
 
+import h5py
 from joblib import Parallel
 import numpy as np
 
@@ -102,6 +104,65 @@ def get_ik_failures_mask(joint_angles: np.ndarray) -> np.ndarray:
     zeros = np.zeros_like(joint_angles)  # (..., joint)
     is_zero = np.isclose(joint_angles, zeros)
     return ~np.all(is_zero, axis=-1)
+
+
+def load_session_stats(path: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Load session-level mean/std from json."""
+    with open(path, "r") as f:
+        data = json.load(f)
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for session, stats in data.items():
+        mean = np.asarray(stats["mean"])
+        std = np.asarray(stats["std"])
+        std = np.where(std < 1e-6, 1e-6, std)
+        out[session] = (mean, std)
+    return out
+
+
+def compute_joint_angle_stats(
+    hdf5_paths: list[os.PathLike | str],
+    skip_ik_failures: bool = True,
+    chunk_size: int = 100_000,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-joint mean/std across a list of HDF5 sessions."""
+
+    total_sum = None
+    total_sumsq = None
+    total_count = 0
+
+    for path in hdf5_paths:
+        with h5py.File(path, "r") as h5f:
+            timeseries = h5f["emg2pose"]["timeseries"]
+            n_samples = len(timeseries)
+            for start in range(0, n_samples, chunk_size):
+                end = min(start + chunk_size, n_samples)
+                chunk = timeseries[start:end]
+                joint_angles = np.asarray(chunk["joint_angles"], dtype=np.float64)
+                if skip_ik_failures:
+                    mask = get_ik_failures_mask(joint_angles)
+                else:
+                    mask = np.ones(joint_angles.shape[0], dtype=bool)
+
+                if mask.sum() == 0:
+                    continue
+
+                masked_angles = joint_angles[mask]
+                if total_sum is None:
+                    total_sum = masked_angles.sum(axis=0)
+                    total_sumsq = np.square(masked_angles).sum(axis=0)
+                else:
+                    total_sum += masked_angles.sum(axis=0)
+                    total_sumsq += np.square(masked_angles).sum(axis=0)
+                total_count += int(mask.sum())
+
+    if total_sum is None or total_count == 0:
+        raise RuntimeError("No joint angle samples available to compute stats.")
+
+    mean = total_sum / total_count
+    var = total_sumsq / total_count - mean**2
+    std = np.sqrt(np.maximum(var, 1e-12))
+    std = np.where(std < 1e-6, 1e-6, std)
+    return mean.astype(np.float32), std.astype(np.float32)
 
 
 def downsample(

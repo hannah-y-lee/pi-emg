@@ -1,7 +1,7 @@
 defaults:
   - _self_
   - datamodule: default
-  - optimizer: adam
+  - optimizer: adamw
   - data_split: full_split
   - transforms: rotation_augmentation
   - experiment: tracking_vemg2pose
@@ -10,12 +10,14 @@ data_location: ~/emg2pose_data
 
 seed: 42
 
-batch_size: 64
-num_workers: 0  # Number of workers for dataloading
+batch_size: 256 #256 #64
+num_workers: 8  # Number of workers for dataloading
 
 train: True  # Whether to run training
 eval: True  # Whether to run evaluation on validation and test splits
 checkpoint: null  # Optional path to checkpoint file
+
+initial_pos_dropout_prob: 0.0  # Probability of zeroing the initial pose input during training
 
 monitor_metric: val_loss
 monitor_mode: min
@@ -30,6 +32,16 @@ trainer:
 # By default: static learning rate
 lr_scheduler:
   null
+
+joint_angle_norm:
+  enabled: false
+  skip_ik_failures: true
+
+output_scale_schedule:
+  enabled: false
+  start_scale: 1.0
+  end_scale: 0.1
+  warmup_epochs: 10
 
 callbacks:
   - _target_: pytorch_lightning.callbacks.LearningRateMonitor

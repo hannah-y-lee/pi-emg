@@ -20,6 +20,7 @@ import torch
 from emg2pose import transforms
 from emg2pose.transforms import Transform
 from emg2pose.utils import get_contiguous_ones, get_ik_failures_mask
+from emg2pose.utils import load_session_stats
 
 
 @dataclass
@@ -139,6 +140,17 @@ class Emg2PoseSessionData:
     def __str__(self) -> str:
         return f"{self.__class__.__name__} {self.session_name} ({len(self)} samples)"
 
+    @property
+    def emg_mean_std(self) -> tuple[np.ndarray, np.ndarray]:
+        """Per-channel mean and std of raw EMG for the full session."""
+        if not hasattr(self, "_emg_mean_std"):
+            emg = np.asarray(self.timeseries[self.EMG])
+            mean = emg.mean(axis=0)
+            std = emg.std(axis=0)
+            std = np.where(std < 1e-6, 1e-6, std)
+            self._emg_mean_std = (mean, std)
+        return self._emg_mean_std
+
 
 @dataclass
 class WindowedEmgDataset(torch.utils.data.Dataset):
@@ -174,6 +186,8 @@ class WindowedEmgDataset(torch.utils.data.Dataset):
         default_factory=transforms.ExtractToTensor
     )
     skip_ik_failures: bool = False
+    normalize_per_session: bool = False
+    session_stats: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
 
     def __post_init__(
         self,
@@ -265,6 +279,16 @@ class WindowedEmgDataset(torch.utils.data.Dataset):
         # Extract EMG tensor corresponding to the window
         emg = self.transform(window)
         assert torch.is_tensor(emg)
+        if self.normalize_per_session:
+            mean_std = None
+            if self.session_stats and self.session.session_name in self.session_stats:
+                mean_std = self.session_stats[self.session.session_name]
+            else:
+                mean_std = self.session.emg_mean_std
+            mean, std = mean_std
+            mean_t = torch.as_tensor(mean, device=emg.device, dtype=emg.dtype)
+            std_t = torch.as_tensor(std, device=emg.device, dtype=emg.dtype)
+            emg = (emg - mean_t) / std_t
 
         # Extract joint angle labels
         joint_angles = window[Emg2PoseSessionData.JOINT_ANGLES]
@@ -280,4 +304,5 @@ class WindowedEmgDataset(torch.utils.data.Dataset):
             "no_ik_failure": no_ik_failure,  # T
             "window_start_idx": window_start,
             "window_end_idx": window_end,
+            "session_name": self.session.session_name,
         }

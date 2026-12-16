@@ -6,6 +6,7 @@
 
 
 import collections
+import math
 from collections.abc import Sequence
 
 from typing import Literal
@@ -13,6 +14,26 @@ from typing import Literal
 import torch
 
 from torch import nn
+
+from emg2pose.constants import EMG_SAMPLE_RATE
+
+
+def _resolve_window_size(
+    window_size: int | None,
+    window_size_samples: int | None,
+    hop_length: int,
+) -> int:
+    if window_size is None:
+        if window_size_samples is None:
+            raise ValueError(
+                "Either window_size or window_size_samples must be provided."
+            )
+        if hop_length <= 0:
+            raise ValueError("hop_length must be positive when deriving window size")
+        window_size = math.ceil(window_size_samples / hop_length)
+    if window_size <= 0:
+        raise ValueError("window_size must be positive")
+    return int(window_size)
 
 
 ##################
@@ -65,6 +86,259 @@ class BatchNorm1d(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.permute_back(self.bn(self.permute_forward(inputs)))
+
+
+class EmgSpectrogramFrontEnd(nn.Module):
+    """Compute a log-mean spectrogram and flatten frequency bins into channels.
+
+    The module mirrors the functionality of the legacy ``NewLogSpectrogram`` transform,
+    but it operates on GPU tensors and exposes ``kernel_size``/``stride`` so it can
+    slot into the existing TDS receptive-field calculations.
+    """
+
+    DEFAULT_FREQ_BANDS: Sequence[tuple[float, float]] = (
+        (31.25, 62.5),
+        (62.5, 125.0),
+        (125.0, 250.0),
+        (250.0, 375.0),
+        (375.0, 687.5),
+        (687.5, 1000.0),
+    )
+
+    def __init__(
+        self,
+        in_channels: int,
+        n_fft: int = 64,
+        hop_length: int = 10,
+        sample_rate: int = EMG_SAMPLE_RATE,
+        freq_bands: Sequence[tuple[float, float]] | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+
+        self.in_channels = in_channels
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.sample_rate = sample_rate
+        self.freq_bands = tuple(freq_bands or self.DEFAULT_FREQ_BANDS)
+        self.eps = eps
+
+        self.num_fft_bins = self.n_fft // 2 + 1
+        self.num_output_bins = len(self.freq_bands)
+        self.out_channels = self.in_channels * self.num_output_bins
+
+        window = torch.hann_window(self.n_fft)
+        self.register_buffer("window", window, persistent=False)
+        aggregation = self._build_aggregation_matrix()
+        self.register_buffer("aggregation_matrix", aggregation, persistent=False)
+
+        # Attributes used by the receptive-field computation in TdsNetwork
+        self.kernel_size = self.n_fft
+        self.stride = self.hop_length
+
+    def _build_aggregation_matrix(self) -> torch.Tensor:
+        aggregation = torch.zeros(self.num_output_bins, self.num_fft_bins)
+        for idx, (lower_hz, upper_hz) in enumerate(self.freq_bands):
+            lower_bin = int(lower_hz * self.n_fft / self.sample_rate)
+            upper_bin = int(upper_hz * self.n_fft / self.sample_rate)
+            if upper_hz >= self.sample_rate / 2:
+                upper_bin = self.num_fft_bins
+            upper_bin = max(upper_bin, lower_bin + 1)
+            count = upper_bin - lower_bin
+            aggregation[idx, lower_bin:upper_bin] = 1.0 / count
+        return aggregation
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        batch, channels, time = inputs.shape
+
+        window = self.window.to(device=inputs.device, dtype=inputs.dtype)
+        aggregation = self.aggregation_matrix.to(
+            device=inputs.device, dtype=inputs.dtype
+        )
+
+        x = inputs.reshape(batch * channels, time)
+        spec = torch.stft(
+            x,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.n_fft,
+            window=window,
+            center=False,
+            normalized=True,
+            return_complex=True,
+        )
+        spec = spec.abs().pow(2.0)
+        spec = spec.reshape(batch, channels, self.num_fft_bins, -1).transpose(-2, -1)
+        aggregated = torch.matmul(spec, aggregation.T)
+        aggregated = torch.log10(aggregated.clamp_min(self.eps))
+
+        # Reshape to (B, C * num_output_bins, T')
+        aggregated = aggregated.permute(0, 1, 3, 2).reshape(
+            batch, channels * self.num_output_bins, -1
+        )
+        return aggregated
+
+
+class RollingTimeNorm(nn.Module):
+    """Causally normalize activations along time with a rolling z-score."""
+
+    def __init__(
+        self,
+        window_size: int | None = None,
+        warmup: int = 125,
+        eps: float = 1e-2,
+        window_size_samples: int | None = None,
+        hop_length: int = 1,
+    ) -> None:
+        super().__init__()
+        self.window_size = _resolve_window_size(
+            window_size=window_size,
+            window_size_samples=window_size_samples,
+            hop_length=hop_length,
+        )
+        self.warmup = int(min(warmup, self.window_size))
+        self.eps = eps
+        self.kernel_size = 1
+        self.stride = 1
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        if inputs.dim() != 3:
+            raise ValueError(
+                f"RollingTimeNorm expects (B, C, T) input, got shape {inputs.shape}"
+            )
+        if inputs.shape[-1] == 0:
+            return inputs
+
+        B, C, T = inputs.shape
+        x = inputs.permute(2, 0, 1).reshape(T, B * C)
+        normalized = torch.empty_like(x)
+
+        cumsum = x.cumsum(dim=0)
+        cumsum2 = (x**2).cumsum(dim=0)
+
+        if T <= self.warmup:
+            mean = cumsum[-1] / T
+            mean2 = cumsum2[-1] / T
+            std = torch.sqrt((mean2 - mean**2).clamp_min(0.0) + self.eps)
+            normalized = (x - mean) / std
+            return normalized.reshape(T, B, C).permute(1, 2, 0)
+
+        warmup_sum = cumsum[self.warmup - 1]
+        warmup_sum2 = cumsum2[self.warmup - 1]
+        warmup_mean = warmup_sum / self.warmup
+        warmup_mean2 = warmup_sum2 / self.warmup
+        warmup_std = torch.sqrt(
+            (warmup_mean2 - warmup_mean**2).clamp_min(0.0) + self.eps
+        )
+        normalized[: self.warmup] = (x[: self.warmup] - warmup_mean) / warmup_std
+
+        transition_end = min(T, self.window_size)
+        for t in range(self.warmup, transition_end):
+            count = t + 1
+            mean = cumsum[t] / count
+            mean2 = cumsum2[t] / count
+            std = torch.sqrt((mean2 - mean**2).clamp_min(0.0) + self.eps)
+            normalized[t] = (x[t] - mean) / std
+
+        if T > self.window_size:
+            window = self.window_size
+            for t in range(window, T):
+                start_idx = t - window + 1
+                window_sum = cumsum[t] - (cumsum[start_idx - 1] if start_idx > 0 else 0)
+                window_sum2 = cumsum2[t] - (
+                    cumsum2[start_idx - 1] if start_idx > 0 else 0
+                )
+                window_mean = window_sum / window
+                window_mean2 = window_sum2 / window
+                window_std = torch.sqrt(
+                    (window_mean2 - window_mean**2).clamp_min(0.0) + self.eps
+                )
+                normalized[t] = (x[t] - window_mean) / window_std
+
+        return normalized.reshape(T, B, C).permute(1, 2, 0)
+
+
+class RollingTimeNormFast(nn.Module):
+    """Vectorized variant of ``RollingTimeNorm`` with identical semantics."""
+
+    def __init__(
+        self,
+        window_size: int | None = None,
+        warmup: int = 125,
+        eps: float = 1e-2,
+        window_size_samples: int | None = None,
+        hop_length: int = 1,
+    ) -> None:
+        super().__init__()
+        self.window_size = _resolve_window_size(
+            window_size=window_size,
+            window_size_samples=window_size_samples,
+            hop_length=hop_length,
+        )
+        self.warmup = int(min(warmup, self.window_size))
+        self.eps = eps
+        self.kernel_size = 1
+        self.stride = 1
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        if inputs.dim() != 3:
+            raise ValueError(
+                f"RollingTimeNormFast expects (B, C, T) input, got shape {inputs.shape}"
+            )
+        B, C, T = inputs.shape
+        if T == 0:
+            return inputs
+
+        x = inputs.reshape(B * C, T)
+        cumsum = torch.cumsum(x, dim=-1)
+        cumsum2 = torch.cumsum(x**2, dim=-1)
+
+        result = torch.empty_like(x)
+        if T <= self.warmup:
+            mean = cumsum[:, -1:] / T
+            mean2 = cumsum2[:, -1:] / T
+            std = torch.sqrt((mean2 - mean**2).clamp_min(0.0) + self.eps)
+            result = (x - mean) / std
+            return result.reshape(B, C, T)
+
+        warmup_sum = cumsum[:, self.warmup - 1 : self.warmup]
+        warmup_sum2 = cumsum2[:, self.warmup - 1 : self.warmup]
+        warmup_mean = warmup_sum / self.warmup
+        warmup_mean2 = warmup_sum2 / self.warmup
+        warmup_std = torch.sqrt(
+            (warmup_mean2 - warmup_mean**2).clamp_min(0.0) + self.eps
+        )
+        result[:, : self.warmup] = (x[:, : self.warmup] - warmup_mean) / warmup_std
+
+        transition_end = min(T, self.window_size)
+        if transition_end > self.warmup:
+            idx = torch.arange(
+                self.warmup, transition_end, device=x.device, dtype=torch.long
+            )
+            counts = (idx + 1).to(x.dtype).unsqueeze(0)
+            prefix_sum = cumsum[:, idx]
+            prefix_sum2 = cumsum2[:, idx]
+            prefix_mean = prefix_sum / counts
+            prefix_mean2 = prefix_sum2 / counts
+            prefix_std = torch.sqrt(
+                (prefix_mean2 - prefix_mean**2).clamp_min(0.0) + self.eps
+            )
+            result[:, self.warmup:transition_end] = (
+                x[:, self.warmup:transition_end] - prefix_mean
+            ) / prefix_std
+
+        if T > self.window_size:
+            window = self.window_size
+            window_sum = cumsum[:, window:] - cumsum[:, :-window]
+            window_sum2 = cumsum2[:, window:] - cumsum2[:, :-window]
+            window_mean = window_sum / window
+            window_mean2 = window_sum2 / window
+            window_std = torch.sqrt(
+                (window_mean2 - window_mean**2).clamp_min(0.0) + self.eps
+            )
+            result[:, window:] = (x[:, window:] - window_mean) / window_std
+
+        return result.reshape(B, C, T)
 
 
 class Conv1dBlock(nn.Module):
@@ -314,7 +588,7 @@ class TdsStage(nn.Module):
 
 class TdsNetwork(nn.Module):
     def __init__(
-        self, conv_blocks: Sequence[Conv1dBlock], tds_stages: Sequence[TdsStage]
+        self, conv_blocks: Sequence[nn.Module], tds_stages: Sequence[TdsStage]
     ):
         super().__init__()
         self.layers = nn.Sequential(*conv_blocks, *tds_stages)
@@ -328,20 +602,40 @@ class TdsNetwork(nn.Module):
         left, stride = 0, 1
 
         for conv_block in conv_blocks:
-            left += (conv_block.kernel_size - 1) * stride
-            stride *= conv_block.stride
+            left, stride = self._accumulate_conv_context(conv_block, left, stride)
 
         for tds_stage in tds_stages:
 
             conv_block = tds_stage.layers.conv1dblock
-            left += (conv_block.kernel_size - 1) * stride
-            stride *= conv_block.stride
+            left, stride = self._accumulate_conv_context(conv_block, left, stride)
 
             tds_block = tds_stage.layers.tds_block
             for _ in range(tds_block.num_blocks):
                 left += (tds_block.kernel_width - 1) * stride
 
         return left
+
+    @staticmethod
+    def _accumulate_conv_context(
+        module: nn.Module, left: int, stride: int
+    ) -> tuple[int, int]:
+        kernel_size = getattr(module, "kernel_size", None)
+        module_stride = getattr(module, "stride", None)
+        if kernel_size is None or module_stride is None:
+            raise AttributeError(
+                f"{module.__class__.__name__} must define kernel_size and stride "
+                "to be used in TdsNetwork."
+            )
+        if isinstance(kernel_size, Sequence):
+            if len(kernel_size) != 1:
+                raise ValueError(
+                    f"Expected scalar kernel_size, got {kernel_size} "
+                    f"from module {module.__class__.__name__}"
+                )
+            kernel_size = kernel_size[0]
+        left += (kernel_size - 1) * stride
+        stride *= module_stride
+        return left, stride
 
 
 #############
@@ -540,3 +834,15 @@ class SequentialLSTM(nn.Module):
     def _non_sequential_forward(self, x):
         """Non-sequential forward pass, where x is (batch, time, channel)."""
         return self.mlp_out(self.lstm(x)[0]) * self.scale
+
+
+class LinearHead(nn.Module):
+    """Linear projection with optional output scaling."""
+
+    def __init__(self, in_channels: int, out_channels: int, scale: float = 1.0):
+        super().__init__()
+        self.proj = nn.Linear(in_channels, out_channels)
+        self.scale = scale
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x) * self.scale

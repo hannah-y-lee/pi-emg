@@ -14,7 +14,9 @@ from typing import Any
 
 import hydra
 import pytorch_lightning as pl
+import torch
 from emg2pose import transforms
+from emg2pose import utils
 
 from emg2pose.lightning import Emg2PoseModule
 from emg2pose.transforms import Transform
@@ -23,6 +25,9 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 
 log = logging.getLogger(__name__)
+
+# Enable Tensor Core-friendly matmul precision when available (e.g., RTX 4090).
+torch.set_float32_matmul_precision("medium")
 
 
 def make_data_module(config: DictConfig):
@@ -49,6 +54,8 @@ def make_data_module(config: DictConfig):
         val_sessions=val_sessions,
         test_sessions=test_sessions,
         skip_ik_failures=config.datamodule.get("skip_ik_failures", False),
+        normalize_per_session=config.datamodule.get("normalize_per_session", False),
+        session_stats_path=config.datamodule.get("session_stats_path"),
     )
 
     # Instantiate transforms
@@ -69,7 +76,14 @@ def make_lightning_module(config: DictConfig):
         optimizer_conf=config.optimizer,
         lr_scheduler_conf=config.lr_scheduler,
         provide_initial_pos=config.provide_initial_pos,
+        initial_pos_dropout_prob=config.get("initial_pos_dropout_prob", 0.0),
         loss_weights=config.loss_weights,
+        tasks=config.get("tasks"),
+        joint_angle_norm=config.get("joint_angle_norm"),
+        output_scale_schedule=config.get("output_scale_schedule"),
+        parallel_tasks=config.get("parallel_tasks", False),
+        adaptive_low_pass_betas=config.get("adaptive_low_pass_betas"),
+        adaptive_low_pass_freq=config.get("adaptive_low_pass_freq", 50.0),
     )
 
 
@@ -86,20 +100,17 @@ def train(
     # (see `pl_worker_init_fn()`).
     pl.seed_everything(config.seed, workers=True)
 
-    if config.checkpoint is not None:
-        log.info(f"Loading from checkpoint {config.checkpoint}")
-        module = Emg2PoseModule.load_from_checkpoint(
-            config.checkpoint,
-            network=config.network,
-            optimizer=config.optimizer,
-            lr_scheduler=config.lr_scheduler,
-        )
-    else:
-        log.info(f"Instantiating LightningModule {Emg2PoseModule}")
-        module = make_lightning_module(config)
+    log.info(f"Instantiating LightningModule {Emg2PoseModule}")
+    module = make_lightning_module(config)
 
     log.info(f"Instantiating LightningDataModule {config.datamodule}")
     datamodule = make_data_module(config)
+    if config.get("joint_angle_norm", {}).get("enabled", False):
+        skip_ik = config.joint_angle_norm.get("skip_ik_failures", True)
+        mean, std = utils.compute_joint_angle_stats(
+            datamodule.train_sessions, skip_ik_failures=skip_ik
+        )
+        module.set_joint_angle_stats(mean, std)
 
     # Instantiate callbacks
     callback_configs = config.get("callbacks", [])
@@ -115,20 +126,68 @@ def train(
 
     results = {}
     if config.train:
+        ckpt_path = config.checkpoint
 
         # Train
-        trainer.fit(module, datamodule)
+        trainer.fit(module, datamodule, ckpt_path=ckpt_path)
 
         # Load the best checkpoint
-        checkpoint_callback = trainer.checkpoint_callback
-        if checkpoint_callback is None:
+        checkpoint_callbacks = [
+            cb
+            for cb in trainer.callbacks
+            if isinstance(cb, pl.callbacks.ModelCheckpoint)
+        ]
+        if not checkpoint_callbacks:
             raise RuntimeError("No checkpoint callback found in trainer")
-        best_checkpoint_path = checkpoint_callback.best_model_path
-        module = module.__class__.load_from_checkpoint(best_checkpoint_path)
+
+        primary_checkpoint = checkpoint_callbacks[0]
+        best_checkpoint_path = primary_checkpoint.best_model_path
+        module = module.__class__.load_from_checkpoint(
+            best_checkpoint_path,
+            network_conf=config.pose_module,
+            optimizer_conf=config.optimizer,
+            lr_scheduler_conf=config.lr_scheduler,
+            provide_initial_pos=config.provide_initial_pos,
+            initial_pos_dropout_prob=config.get("initial_pos_dropout_prob", 0.0),
+            loss_weights=config.loss_weights,
+            tasks=config.get("tasks"),
+            parallel_tasks=config.get("parallel_tasks", False),
+            adaptive_low_pass_betas=config.get("adaptive_low_pass_betas"),
+            adaptive_low_pass_freq=config.get("adaptive_low_pass_freq", 50.0),
+        )
 
         results["best_checkpoint"] = best_checkpoint_path
+        if len(checkpoint_callbacks) > 1:
+            results["best_checkpoints"] = {
+                (cb.monitor or f"checkpoint_{idx}"): cb.best_model_path
+                for idx, cb in enumerate(checkpoint_callbacks)
+            }
 
     if config.eval:
+        # If only evaluating a checkpoint, load it before running val/test.
+        if not config.train and config.checkpoint is not None:
+            module = module.__class__.load_from_checkpoint(
+                config.checkpoint,
+                network_conf=config.pose_module,
+                optimizer_conf=config.optimizer,
+                lr_scheduler_conf=config.lr_scheduler,
+                provide_initial_pos=config.provide_initial_pos,
+                initial_pos_dropout_prob=config.get("initial_pos_dropout_prob", 0.0),
+                loss_weights=config.loss_weights,
+                tasks=config.get("tasks"),
+                joint_angle_norm=config.get("joint_angle_norm"),
+                output_scale_schedule=config.get("output_scale_schedule"),
+                parallel_tasks=config.get("parallel_tasks", False),
+                adaptive_low_pass_betas=config.get("adaptive_low_pass_betas"),
+                adaptive_low_pass_freq=config.get("adaptive_low_pass_freq", 50.0),
+            )
+            if config.get("joint_angle_norm", {}).get("enabled", False):
+                if module.model.joint_angle_mean is None:
+                    skip_ik = config.joint_angle_norm.get("skip_ik_failures", True)
+                    mean, std = utils.compute_joint_angle_stats(
+                        datamodule.train_sessions, skip_ik_failures=skip_ik
+                    )
+                    module.set_joint_angle_stats(mean, std)
 
         # Compute validation and test set metrics
         module.eval()

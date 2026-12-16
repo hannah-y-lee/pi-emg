@@ -1,5 +1,8 @@
 _target_: emg2pose.pose_modules.StatePoseModule
 predict_vel: False
 state_condition: True
+n_decoder_resets: null
+learn_initial_pos: False
+initial_pos_init: 0.0
 
 network: ${network}
