@@ -71,4 +71,4 @@ hydra:
     config:
       override_dirname:
         exclude_keys:
-          - seed
+          - num_workers

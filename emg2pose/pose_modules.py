@@ -4,13 +4,24 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
+import os
 from collections.abc import Sequence
-import torch
-from emg2pose.constants import EMG_SAMPLE_RATE
-from emg2pose.networks import LinearHead, SequentialLSTM
+from contextlib import contextmanager
 
+import torch
 from torch import nn
 from torch.nn.functional import interpolate
+
+from emg2pose.constants import EMG_SAMPLE_RATE, NUM_JOINTS
+from emg2pose.networks import (
+    LinearHead,
+    McLayerSequentialLSTM,
+    SequentialLSTM,
+    TdsNetwork,
+)
+from emg2pose.tram import BaseTramHead
+from emg2pose.user_ids import DEFAULT_USER_IDX
 
 
 def velocity_adaptive_filter(
@@ -72,8 +83,16 @@ class BasePoseModule(nn.Module):
         out_channels: int = 20,
         learn_initial_pos: bool = False,
         initial_pos_init: float = 0.0,
+        predict_delta: bool = False,
+        concat_ref_pos: bool = False,
+        delta_feedback_pos: bool = False,
+        tram_head: BaseTramHead | None = None,
+        domain_classifier: nn.Module | None = None,
     ):
         super().__init__()
+        self._prefix: str = '' # For use with parameter_mode
+        self._target_keys: Sequence[str] = () # For use with parameter_mode
+
         self.network = network
         self.out_channels = out_channels
         self.learn_initial_pos = learn_initial_pos
@@ -87,6 +106,19 @@ class BasePoseModule(nn.Module):
         self.joint_angle_norm_enabled = False
         self.register_buffer("joint_angle_mean", None, persistent=True)
         self.register_buffer("joint_angle_std", None, persistent=True)
+        self.predict_delta = predict_delta
+        if self.predict_delta:
+            self.ref_pos_param = nn.Parameter(torch.zeros(NUM_JOINTS))
+        self.concat_ref_pos = concat_ref_pos
+        self.delta_feedback_pos = delta_feedback_pos
+
+        self.tram_head = tram_head # Needs to accept (x,) and {'user_idx': ..., 'sample_idx': ...}
+        if tram_head is not None:
+            if learn_initial_pos:
+                self.tram_initial_pos_embedding = copy.deepcopy(self.initial_pos_embedding)
+            if self.predict_delta:
+                self.tram_ref_pos_param = copy.deepcopy(self.ref_pos_param)
+        self.domain_classifier = domain_classifier
 
     def enable_joint_angle_norm(self, enabled: bool = True) -> None:
         self.joint_angle_norm_enabled = bool(enabled)
@@ -142,8 +174,9 @@ class BasePoseModule(nn.Module):
         task_name: str | None = None,
         pos_for_first_t: bool = False,
         num_position_steps: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        pred_rollout, gt_slice, mask_slice = self._predict_rollout(
+        skip_computation: bool = False, # Assign pred_rollout = gt_slice without doing anything else.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+        pred_rollout, gt_slice, mask_slice, aux_data = self._predict_rollout(
             batch=batch,
             provide_initial_pos=provide_initial_pos,
             initial_pos_dropout_prob=initial_pos_dropout_prob,
@@ -153,6 +186,7 @@ class BasePoseModule(nn.Module):
             task_name=task_name,
             pos_for_first_t=pos_for_first_t,
             num_position_steps=num_position_steps,
+            skip_computation=skip_computation,
         )
 
         # Match the sample rate of the predictions to that of the joint angles
@@ -161,7 +195,34 @@ class BasePoseModule(nn.Module):
         mask_slice = self.align_mask(mask_slice, n_time)
         pred = self._denormalize_angles(pred)
 
-        return pred, gt_slice, mask_slice
+        # print(f'{pred.shape = }, {gt_slice.shape = }, {mask_slice.shape = }')
+        return pred, gt_slice, mask_slice, aux_data
+
+    def __getattr__(self, name: str):
+        # Prevent infinite recursion when looking up internal private attributes
+        if name.startswith("_"):
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        prefix = self.__getattribute__("_prefix")
+        full_name = (prefix + name) if name in self._target_keys else name
+        try:
+            return super().__getattr__(full_name)
+        except AttributeError:
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}' (resolved to '{full_name}')"
+            )
+
+    @contextmanager
+    def parameter_mode(self, prefix: str, target_keys: Sequence[str] = ()):
+        """prefix should include trailing underscore."""
+        old_prefix = self._prefix
+        old_target_keys = self._target_keys
+        self._prefix = prefix
+        self._target_keys = target_keys
+        try:
+            yield self
+        finally:
+            self._prefix = old_prefix
+            self._target_keys = old_target_keys
 
     def _predict_rollout(
         self,
@@ -174,7 +235,8 @@ class BasePoseModule(nn.Module):
         task_name: str | None = None,
         pos_for_first_t: bool = False,
         num_position_steps: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        skip_computation: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """
         Predict at rollout rate before temporal alignment.
 
@@ -184,6 +246,11 @@ class BasePoseModule(nn.Module):
             mask_slice: (B, T_full) before alignment.
         """
         emg = batch["emg"]
+        user_idx = batch["user"]
+        side = batch["side"]
+        sample_idx = batch.get("_sample_idx", None)
+        session_idx = batch.get("session_idx", None)
+
         joint_angles = batch["joint_angles"]
         no_ik_failure = batch["no_ik_failure"]
 
@@ -233,7 +300,32 @@ class BasePoseModule(nn.Module):
         gt_slice = joint_angles[..., slice(start, stop)]
         mask_slice = no_ik_failure[..., slice(start, stop)]
         gt_slice_norm = self._normalize_angles(gt_slice)
+        if skip_computation:
+            return gt_slice, gt_slice, mask_slice, {}
 
+        if self.predict_delta:
+            ref_pos = torch.where( # BD
+                provide_mask_view, 
+                initial_pos, # BD
+                torch.broadcast_to(self.ref_pos_param[None, :], initial_pos.shape), # 1D -> BD
+            )
+        else:
+            ref_pos = None
+
+        # precompute features since they are shared.
+        if self.tram_head is not None or self.domain_classifier is not None:
+            if isinstance(self.network, TdsNetwork):
+                features = self.network(
+                    emg,
+                    user_idx=user_idx,
+                    sample_idx=sample_idx,
+                    session_idx=session_idx,
+                    side=side,
+                )  # BCT
+            else:
+                features = self.network(emg)
+        else:
+            features = None
         pred_rollout = self._predict_pose(
             emg,
             initial_pos,
@@ -244,9 +336,81 @@ class BasePoseModule(nn.Module):
             task_name=task_name,
             pos_for_first_t=pos_for_first_t,
             num_position_steps=num_position_steps,
+            user_idx=user_idx,
+            sample_idx=sample_idx,
+            session_idx=session_idx,
+            side=side,
+            ref_pos=ref_pos,
+            features=(features.detach() if (isinstance(features, torch.Tensor) and (self.tram_head is not None) and (self.training)) else features),
         )
+        if self.predict_delta and not self.delta_feedback_pos and ref_pos is not None:
+            pred_rollout = pred_rollout + ref_pos[:, :, None] # BDT
 
-        return pred_rollout, gt_slice, mask_slice
+        
+        if self.tram_head is not None and self.training:
+            # TRAM: one path for with PI and one path without
+            # Both paths share the feature extractor (self.network).
+            # We choose to completely separate the entire decoder component
+            # such that there are no shared parameters
+
+            with self.parameter_mode('tram_', ('initial_pos_embedding',)) as _:
+                tram_initial_pos_zero = self._zero_or_learned_initial(initial_pos)
+            tram_initial_pos = torch.where(provide_mask_view, initial_pos_norm, tram_initial_pos_zero)
+            if self.training and isinstance(drop_prob, torch.Tensor) and torch.any(drop_prob > 0.0):
+                tram_initial_pos = torch.where(drop_mask, tram_initial_pos_zero, tram_initial_pos)
+
+            if self.predict_delta:
+                tram_ref_pos = torch.where( # BD
+                    provide_mask_view, 
+                    tram_initial_pos, # BD
+                    torch.broadcast_to(self.tram_ref_pos_param[None, :], tram_initial_pos.shape), # 1D -> BD
+                )
+            else:
+                tram_ref_pos = None
+
+
+            with self.parameter_mode('tram_', ('initial_pos_embedding', 'ref_pos_param', 'decoder')) as _:
+                features = self.tram_head(
+                    features,
+                    user_idx=user_idx,
+                    sample_idx=sample_idx,
+                    session_idx=session_idx,
+                    side=side,
+                )
+                tram_pred_rollout = self._predict_pose(
+                    emg,
+                    tram_initial_pos,
+                    gt_slice_norm,
+                    reset_decoder_state=reset_decoder_state,
+                    constant_prev_state=constant_prev_state,
+                    ablate_feedback=ablate_feedback,
+                    task_name=task_name,
+                    pos_for_first_t=pos_for_first_t,
+                    num_position_steps=num_position_steps,
+                    user_idx=user_idx,
+                    sample_idx=sample_idx,
+                    session_idx=session_idx,
+                    side=side,
+                    ref_pos=tram_ref_pos,
+                    features=features,
+                )
+
+            if self.predict_delta and not self.delta_feedback_pos and tram_ref_pos is not None:
+                tram_pred_rollout = tram_pred_rollout + tram_ref_pos[:, :, None] # BDT
+            pred_rollout = torch.cat([pred_rollout, tram_pred_rollout], dim=1) # (B, 2*D, T)
+
+        if self.domain_classifier is not None:
+            domain_labels = torch.where(user_idx == DEFAULT_USER_IDX, user_idx, 2*user_idx - 1 + side) # there are two sides. non-default users start at index 1.
+            assert isinstance(features, torch.Tensor)
+            domain_predictions = self.domain_classifier(features)
+            aux_data = {
+                'domain_predictions': domain_predictions,
+                'domain_labels': domain_labels,
+            }
+        else:
+            aux_data = {}
+
+        return pred_rollout, gt_slice, mask_slice, aux_data
 
     def forward_with_adaptive_low_pass(
         self,
@@ -261,7 +425,7 @@ class BasePoseModule(nn.Module):
         task_name: str | None = None,
         pos_for_first_t: bool = False,
         num_position_steps: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """
         Predict once, apply adaptive low-pass at rollout frequency for each beta,
         then align every filtered sequence to the full target length.
@@ -271,7 +435,7 @@ class BasePoseModule(nn.Module):
             gt_slice: (B, C, T_full)
             mask_slice: (B, T_full)
         """
-        pred_rollout, gt_slice, mask_slice = self._predict_rollout(
+        pred_rollout, gt_slice, mask_slice, aux_data = self._predict_rollout(
             batch=batch,
             provide_initial_pos=provide_initial_pos,
             initial_pos_dropout_prob=initial_pos_dropout_prob,
@@ -300,7 +464,7 @@ class BasePoseModule(nn.Module):
         filtered_flat = filtered.view(len(betas) * bsz, channels, t_rollout)
         aligned_flat = self.align_predictions(filtered_flat, n_time)
         preds_by_beta = aligned_flat.view(len(betas), bsz, channels, n_time)
-        return preds_by_beta, gt_slice, mask_aligned
+        return preds_by_beta, gt_slice, mask_aligned, aux_data
 
     def _predict_pose(
         self,
@@ -371,7 +535,10 @@ class PoseModule(BasePoseModule):
         teacher_targets: torch.Tensor | None = None,
         **kwargs,
     ):
-        pred = self.network(emg)  # BCT
+        if isinstance(self.network, TdsNetwork):
+            pred = self.network(emg, **kwargs)  # BCT
+        else:
+            pred = self.network(emg)  # BCT
         if self.predict_vel:
             pred = initial_pos[..., None] + torch.cumsum(pred, -1)
         return pred
@@ -396,11 +563,17 @@ class StatePoseModule(BasePoseModule):
         n_decoder_resets: int | None = None,
         learn_initial_pos: bool = False,
         initial_pos_init: float = 0.0,
+        tram_head: BaseTramHead | None = None,
+        domain_classifier: nn.Module | None = None,
+        **kwargs,
     ):
         super().__init__(
             network,
             learn_initial_pos=learn_initial_pos,
             initial_pos_init=initial_pos_init,
+            tram_head=tram_head,
+            domain_classifier=domain_classifier,
+            **kwargs,
         )
         self.decoder = decoder
         self.state_condition = state_condition
@@ -413,6 +586,8 @@ class StatePoseModule(BasePoseModule):
             None if n_decoder_resets in (None, 0) else int(n_decoder_resets)
         )
         self.pos_head: LinearHead | None = None
+        if tram_head is not None:
+            self.tram_decoder = copy.deepcopy(decoder) # copy this to use in the tram PI path.
         if isinstance(self.decoder, SequentialLSTM) and self.predict_vel:
             scale = float(getattr(self.decoder, "scale", 1.0))
             self.pos_head = LinearHead(
@@ -431,10 +606,14 @@ class StatePoseModule(BasePoseModule):
         ablate_feedback: bool | torch.Tensor = False,
         pos_for_first_t: bool = False,
         num_position_steps: int | None = None,
+        features: torch.Tensor | None = None,
         **kwargs,
     ):
-
-        features = self.network(emg)  # BCT
+        if features is None:
+            if isinstance(self.network, TdsNetwork):
+                features = self.network(emg, **kwargs)  # BCT
+            else:
+                features = self.network(emg)
         preds = [initial_pos]
         base_prev_state = initial_pos
 
@@ -463,7 +642,7 @@ class StatePoseModule(BasePoseModule):
         if isinstance(self.decoder, SequentialLSTM):
             self.decoder.reset_state()
 
-        batch_size = features.shape[0]
+        batch_size, features_C, features_T = features.shape
         device = features.device
 
         def _to_batch_bool(value: bool | torch.Tensor) -> torch.Tensor:
@@ -526,6 +705,69 @@ class StatePoseModule(BasePoseModule):
                     "pos_head is not initialized for pos_for_first_t."
                 )
 
+        # Shortcut path for feedback ablation.
+        # This was adapted from the lower code block
+        #    so any new changes to the lower code block will not reflect here.
+        if (
+            isinstance(self.decoder, (SequentialLSTM, McLayerSequentialLSTM))
+            and not use_pos_head
+            and not self.predict_vel
+            and next_reset_step is None
+            and not reset_mask.any().item()
+            and (not self.state_condition or ablate_mask.all().item())
+            and int(os.getenv("USE_ABLATION_SHORTCUT", "1")) # should be int-able or not specified.
+        ):
+            assert initial_pos.ndim == 2
+            assert feedback_state.ndim == 2
+            # Shape: [B, C, T] -> [B, T, C]
+            inputs = features.permute(0, 2, 1)
+            B, T, _ = inputs.shape
+
+            if self.state_condition:
+                # t = 0 gets initial_pos, t > 0 gets feedback_state
+                # Ensure initial_pos and feedback_state have shape [B, 1, C]
+                init_s = initial_pos.unsqueeze(1)
+                feed_s = feedback_state.unsqueeze(1)
+                
+                # Expand feedback_state across T-1 timesteps
+                feed_s = feed_s.expand(-1, T - 1, -1)
+                
+                # Concatenate across sequence length T -> [B, T, C]
+                prev_state = torch.cat([init_s, feed_s], dim=1)
+                inputs = torch.cat([inputs, prev_state], dim=-1)
+
+            if self.concat_ref_pos and self.predict_delta:
+                ref_pos = kwargs['ref_pos']
+                assert ref_pos.ndim == 2
+                # Expand ref_pos across all T timesteps -> [B, T, C]
+                ref_view = ref_pos.unsqueeze(1)
+                ref_view = ref_view.expand(-1, T, -1)
+                inputs = torch.cat([inputs, ref_view], dim=-1)
+
+            # Parallel pass through LSTM
+            if isinstance(self.decoder, McLayerSequentialLSTM):
+                preds_tensor: torch.Tensor = self.decoder._non_sequential_forward(
+                    inputs,
+                    user_idx=kwargs['user_idx'],
+                    sample_idx=kwargs['sample_idx'],
+                )
+            else:
+                preds_tensor: torch.Tensor = self.decoder._non_sequential_forward(inputs)
+
+            if self.predict_delta and self.delta_feedback_pos: 
+                # Note, this is for compatibility with BasePoseModule,
+                #    but it does not actually mean that delta is used for feedback,
+                #    since this branch only executes for (not self.state_condition or ablate_mask.all().item())
+                #    i.e. when there is no feedback at all, or for the feedback ablation condition,
+                #    where the feedback dimensions are replaced by deterministic inputs.
+                ref_pos = kwargs['ref_pos']
+                assert ref_pos.ndim == 2
+                ref_view = ref_pos.unsqueeze(1)
+                preds_tensor = preds_tensor + ref_view
+
+            preds_tensor = preds_tensor.permute(0, 2, 1) # [B, T, C] -> [B, C, T]
+            return preds_tensor
+
         for t in range(features.shape[-1]):
 
             if isinstance(self.decoder, SequentialLSTM):
@@ -561,6 +803,9 @@ class StatePoseModule(BasePoseModule):
                     ablate_view = ablate_mask.view(-1, *([1] * (prev_state.ndim - 1)))
                     prev_state = torch.where(ablate_view, ablate_state, prev_state)
                 inputs = torch.concat([inputs, prev_state], dim=-1)
+            if self.concat_ref_pos and self.predict_delta:
+                ref_pos = kwargs['ref_pos']
+                inputs = torch.concat([inputs, ref_pos], dim=-1)
 
             # Predict pose
             if use_pos_head:
@@ -588,6 +833,9 @@ class StatePoseModule(BasePoseModule):
                 pred = self.decoder(inputs)
                 if self.predict_vel:
                     pred = pred + preds[-1]
+                if self.predict_delta and self.delta_feedback_pos:
+                    ref_pos = kwargs['ref_pos']
+                    pred = pred + ref_pos
             preds.append(pred)
 
         # Remove first pred, because it is the initial_pos (not a network prediction)
@@ -631,7 +879,10 @@ class VEMG2PoseWithInitialState(BasePoseModule):
         ablate_feedback: bool | torch.Tensor = False,
         **kwargs,
     ):
-        features = self.network(emg)  # BCT
+        if isinstance(self.network, TdsNetwork):
+            features = self.network(emg, **kwargs)  # BCT
+        else:
+            features = self.network(emg)
 
         # Resample features to rollout frequency
         seconds = (

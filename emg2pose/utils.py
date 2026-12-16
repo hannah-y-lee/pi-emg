@@ -5,22 +5,19 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import json
 import os
 from collections.abc import Iterator
 from typing import Any
-import json
 
 import h5py
-from joblib import Parallel
 import numpy as np
-
 import pandas as pd
-
 from hydra import compose, initialize, initialize_config_dir
-from scipy.interpolate import interp1d
-
 from hydra.utils import instantiate
+from joblib import Parallel
 from omegaconf import DictConfig, OmegaConf
+from scipy.interpolate import interp1d
 from torch import nn
 from tqdm import tqdm
 
@@ -69,12 +66,14 @@ def load_splits(
 
     # Load dataframe
     df = pd.read_csv(metadata_file)
-
     # Optionally subsample
+    # pandas 2.3.2 and 3.* have different behavior for groupby.(...).apply(...)!
+    # For 2.3.2, .apply leaves the original groupby column,
+    # But for 3.* we need to reset the index as the original column.
     df = df.groupby("split").apply(
         lambda x: x.sample(frac=subsample, random_state=random_seed)
     )
-    df.reset_index(drop=True, inplace=True)
+    df = df.reset_index(level="split").reset_index(drop=True)
 
     # Format as dictionary
     splits = {}
@@ -84,19 +83,17 @@ def load_splits(
     return splits
 
 
-def get_contiguous_ones(binary_vector: np.ndarray) -> list[tuple[int, int]]:
+def get_contiguous_ones(binary_vector: np.ndarray) -> np.ndarray:
     """Get a list of (start_idx, end_idx) for each contiguous block of True values."""
     if (binary_vector == 0).all():
-        return []
+        return np.zeros((0, 2))
 
     ones = np.where(binary_vector)[0]
     boundaries = np.where(np.diff(ones) != 1)[0]
-    return [
-        (ones[i], ones[j])
-        for i, j in zip(
-            np.insert(boundaries + 1, 0, 0), np.append(boundaries, len(ones) - 1)
-        )
-    ]
+    i_s = np.insert(boundaries + 1, 0, 0)
+    j_s = np.append(boundaries, len(ones) - 1)
+    out = np.stack([ones[i_s], ones[j_s]], axis=1)
+    return out
 
 
 def get_ik_failures_mask(joint_angles: np.ndarray) -> np.ndarray:

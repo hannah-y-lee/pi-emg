@@ -12,15 +12,14 @@ import hydra
 import numpy as np
 import pandas as pd
 import pytorch_lightning as pl
-from emg2pose.data import WindowedEmgDataset
-
-from emg2pose.train import make_lightning_module
-from emg2pose.transforms import Compose
 from hydra.utils import instantiate
-
 from omegaconf import DictConfig
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
+
+from emg2pose.data import WindowedEmgDataset
+from emg2pose.train import make_lightning_module
+from emg2pose.transforms import Compose
 
 DEFAULT_DATA_DIR = "/emg2pose_data/"
 
@@ -44,6 +43,7 @@ class EMG2PoseEvaluation:
     batch_size: int = 32
     adaptive_low_pass_betas: list[float] | None = None
     adaptive_low_pass_freq: float = 50.0
+    generalization: str | None = None
 
     def __post_init__(self):
         self.data_dir = self.config.data_location
@@ -60,6 +60,8 @@ class EMG2PoseEvaluation:
     def get_corpus_df(self):
         metadata_file = os.path.join(self.data_dir, "metadata.csv")
         df = pd.read_csv(metadata_file).query(f"split=='{self.split}'")
+        if self.generalization is not None:
+            df = pd.read_csv(metadata_file).query(f"generalization=='{self.generalization}'")
 
         # Optionally subsample corpus for testing purposes
         corpus_subsample = self.config.get("corpus_subsample", 1)

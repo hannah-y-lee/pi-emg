@@ -8,15 +8,13 @@
 import json
 import os
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTupleMeta  # type: ignore
 
 import torch
+from torch import nn
 
 from emg2pose.UmeTrack.lib.common.hand import HandModel
 from emg2pose.UmeTrack.lib.common.hand_skinning import skin_landmarks
-
-from torch import nn
-
 
 DEFAULT_HAND_MODEL_FILE_REL = "./UmeTrack/dataset/generic_hand_model.json"
 
@@ -40,7 +38,7 @@ def load_hand_model_from_json(file_path: str) -> HandModel:
 
 
 class TorchNamedTuple(nn.Module):
-    def __init__(self, named_tuple: NamedTuple | Any, requires_grad: bool = True):
+    def __init__(self, named_tuple: NamedTupleMeta | Any, requires_grad: bool = True):
         """Represent a NamedTuple as a nn.Module (collection of nn.Parameters)
 
         A note on the type signature: type checking for NamedTuples is pretty

@@ -15,14 +15,12 @@ from typing import Any
 import hydra
 import pytorch_lightning as pl
 import torch
-from emg2pose import transforms
-from emg2pose import utils
-
-from emg2pose.lightning import Emg2PoseModule
-from emg2pose.transforms import Transform
 from hydra.utils import instantiate
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from emg2pose import transforms, utils
+from emg2pose.lightning import Emg2PoseModule
+from emg2pose.transforms import Transform
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +33,6 @@ def make_data_module(config: DictConfig):
 
     # Dataset session paths
     def _full_paths(root: str, dataset: ListConfig) -> list[Path]:
-        # sessions = [session["session"] for session in dataset]
         sessions = dataset
         return [
             Path(root).expanduser().joinpath(f"{session}.hdf5") for session in sessions
@@ -84,6 +81,7 @@ def make_lightning_module(config: DictConfig):
         parallel_tasks=config.get("parallel_tasks", False),
         adaptive_low_pass_betas=config.get("adaptive_low_pass_betas"),
         adaptive_low_pass_freq=config.get("adaptive_low_pass_freq", 50.0),
+        **config.get("lightning_module", {}),
     )
 
 
@@ -102,6 +100,7 @@ def train(
 
     log.info(f"Instantiating LightningModule {Emg2PoseModule}")
     module = make_lightning_module(config)
+    log.info(f'{module.model = }')
 
     log.info(f"Instantiating LightningDataModule {config.datamodule}")
     datamodule = make_data_module(config)
@@ -123,6 +122,7 @@ def train(
         **config.trainer,
         callbacks=callbacks,
     )
+    log.info(f'{trainer.log_dir = }')
 
     results = {}
     if config.train:
@@ -200,7 +200,7 @@ def train(
     pprint.pprint(results, sort_dicts=False)
 
 
-@hydra.main(config_path="../config", config_name="base", version_base="1.1")
+@hydra.main(config_path=".", config_name="base", version_base="1.1")
 def cli(config: DictConfig):
     train(config)
 

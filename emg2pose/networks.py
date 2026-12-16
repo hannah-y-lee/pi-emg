@@ -6,13 +6,12 @@
 
 
 import collections
+import inspect
 import math
 from collections.abc import Sequence
-
 from typing import Literal
 
 import torch
-
 from torch import nn
 
 from emg2pose.constants import EMG_SAMPLE_RATE
@@ -595,8 +594,21 @@ class TdsNetwork(nn.Module):
         self.left_context = self._get_left_context(conv_blocks, tds_stages)
         self.right_context = 0
 
-    def forward(self, x):
-        return self.layers(x)
+    def forward(self, x, **kwargs):
+        for layer in self.layers:
+            if hasattr(layer, 'forward'):
+                sig = inspect.signature(layer.forward)
+            elif hasattr(layer, '__call__'):  # noqa: B004
+                sig = inspect.signature(layer.__call__)
+            else:
+                sig = inspect.signature(layer)
+            # Filter kwargs to only pass what the layer actually accepts
+            layer_kwargs = {
+                k: v for k, v in kwargs.items() 
+                    if k in sig.parameters
+            }
+            x = layer(x, **layer_kwargs)
+        return x
 
     def _get_left_context(self, conv_blocks, tds_stages) -> int:
         left, stride = 0, 1
@@ -605,6 +617,8 @@ class TdsNetwork(nn.Module):
             left, stride = self._accumulate_conv_context(conv_block, left, stride)
 
         for tds_stage in tds_stages:
+            if not isinstance(tds_stage, TdsStage):
+                continue
 
             conv_block = tds_stage.layers.conv1dblock
             left, stride = self._accumulate_conv_context(conv_block, left, stride)
@@ -846,3 +860,93 @@ class LinearHead(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.proj(x) * self.scale
+
+
+from emg2pose.mapping import SampleMap, UserMap
+
+
+class McLayerSequentialLSTM(nn.Module):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        hidden_size: int,
+        num_layers: int = 1,
+        scale: float = 1.0,
+        user_p: float | None = None,
+        sample_p: float | None = None,
+    ):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.lstm = nn.LSTM(in_channels, hidden_size, num_layers, batch_first=True)
+        self.hidden: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.mlp_out = nn.Sequential(
+            nn.LeakyReLU(), nn.Linear(hidden_size, out_channels)
+        )
+        self.scale = scale
+        self.user_map = UserMap(
+            n_channels=hidden_size,
+            max_users=317,
+            split_side=True,
+            diag=True,
+            learn_default=True,
+            p=user_p,
+        ) if user_p is not None else None
+        self.sample_map = SampleMap(
+            n_channels=hidden_size,
+            max_users=240686,
+            split_side=False,
+            diag=True,
+            learn_default=True,
+            p=sample_p,
+        ) if sample_p is not None else None
+        return  # noqa: PLR1711
+
+    def reset_state(self):
+        self.hidden = None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        user_idx: torch.Tensor | None = None,
+        sample_idx: torch.Tensor | None = None,
+    ):
+        """Forward pass for a single time step, where x is (batch, channel.)"""
+
+        if self.hidden is None:
+            # Initialize hidden state with zeros
+            batch_size = x.size(0)
+            device = x.device
+            size = (self.num_layers, batch_size, self.hidden_size)
+            self.hidden = (torch.zeros(*size).to(device), torch.zeros(*size).to(device))
+
+        out, self.hidden = self.lstm(x[:, None], self.hidden)
+        h = out[:, 0] # BC
+
+        h = h[:, :, None]
+        if self.user_map is not None:
+            h = self.user_map(h, user_idx)
+        if self.sample_map is not None:
+            h = self.sample_map(h, sample_idx)
+        h = h[:, :, 0]
+
+        return self.mlp_out(h) * self.scale
+
+    def _non_sequential_forward(
+        self,
+        x: torch.Tensor,
+        user_idx: torch.Tensor | None = None,
+        sample_idx: torch.Tensor | None = None,
+    ):
+        """Non-sequential forward pass, where x is (batch, time, channel)."""
+        h: torch.Tensor = self.lstm(x)[0]
+        
+        h = h.permute((0, 2, 1))
+        if self.user_map is not None:
+            h = self.user_map(h, user_idx)
+        if self.sample_map is not None:
+            h = self.sample_map(h, sample_idx)
+        h = h.permute((0, 2, 1))
+
+        return self.mlp_out(h) * self.scale

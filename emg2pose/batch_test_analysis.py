@@ -9,15 +9,10 @@ import os
 from pathlib import Path
 
 import pandas as pd
-import pytorch_lightning as pl
 import torch
-from typing import Any
 from omegaconf import OmegaConf
-from omegaconf import DictConfig, ListConfig
-from omegaconf.base import ContainerMetadata
 
 from emg2pose.test_analysis import EMG2PoseEvaluation
-
 
 DEFAULT_WINDOW_LENGTH = 10_000
 DEFAULT_SPLIT = "test"
@@ -93,6 +88,7 @@ def run_for_log_dir(
     window_length: int,
     batch_size: int,
     skip_ik_failures: bool,
+    generalization: str | None = None,
 ):
     _force_full_torch_load()
     config = _load_config(log_dir)
@@ -140,6 +136,7 @@ def run_for_log_dir(
             split=split,
             skip_ik_failures=skip_ik_failures,
             batch_size=batch_size,
+            generalization=generalization,
         )
         results_df = evaluation.evaluate()
         results_df = evaluation.add_motion_metrics(results_df)
@@ -150,6 +147,34 @@ def run_for_log_dir(
             f"[ok] {log_dir} -> {task_name}: {task_name}_results.csv and {task_name}_results_summary.csv written"
         )
 
+def find_log_dirs(
+    root: Path | str,
+) -> list[Path]:
+    """Criteria:
+
+    * the directory can be any child of root, or root itself.
+    * contains hydra_configs as a child
+
+    Returns:
+        A list of all valid run directories
+    """
+    root = Path(root).expanduser().resolve()
+    valid_dirs: list[Path] = []
+
+    # Traverse root and all subdirectories
+    for path in [root] + list(root.rglob("*")):
+        if not path.is_dir():
+            continue
+
+        has_valid_child = any(
+            child.is_dir() and child.name == 'hydra_configs'
+            for child in path.iterdir()
+        )
+
+        if has_valid_child:
+            valid_dirs.append(path)
+
+    return valid_dirs
 
 def main():
     parser = argparse.ArgumentParser(
@@ -163,18 +188,22 @@ def main():
         "--skip-ik-failures", action="store_true", default=True
     )
     parser.add_argument("--include-ik-failures", action="store_true")
+    parser.add_argument("--generalization", type=str)
 
     args = parser.parse_args()
     skip_ik_failures = args.skip_ik_failures and not args.include_ik_failures
 
     for log_dir in args.log_dirs:
-        run_for_log_dir(
-            Path(log_dir).expanduser(),
-            split=args.split,
-            window_length=args.window_length,
-            batch_size=args.batch_size,
-            skip_ik_failures=skip_ik_failures,
-        )
+        for sub_log_dir in find_log_dirs(log_dir):
+            print(f'Running for {sub_log_dir}')
+            run_for_log_dir(
+                Path(sub_log_dir).expanduser(),
+                split=args.split,
+                window_length=args.window_length,
+                batch_size=args.batch_size,
+                skip_ik_failures=skip_ik_failures,
+                generalization=args.generalization,
+            )
 
 
 if __name__ == "__main__":

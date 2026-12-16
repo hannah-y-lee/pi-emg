@@ -6,28 +6,87 @@
 
 
 import logging
-
-from collections.abc import Mapping, Sequence
+import os
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
 from pathlib import Path
 from typing import Any
 
 import pytorch_lightning as pl
 import torch
-import torch.nn as nn
+from hydra.utils import instantiate
+from omegaconf import DictConfig, OmegaConf
+from torch import nn
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from emg2pose import utils
 from emg2pose.data import WindowedEmgDataset
+from emg2pose.mapping import UserMap
 from emg2pose.metrics import get_default_metrics
 from emg2pose.pose_modules import BasePoseModule
-from hydra.utils import instantiate
-
-from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import ConcatDataset, DataLoader
-
 
 log = logging.getLogger(__name__)
 
+class IndexedConcatDataset(ConcatDataset):
+    def __init__(
+        self,
+        datasets: Iterable[Dataset],
+        shuffle_user_idx: bool = False, # As a control
+        shuffle_side: bool = False,
+        user_idx_key: str = 'user',
+        side_key: str = 'side',
+        random_user_idx: bool = False, # As a control
+        **kwargs,
+    ) -> None:
+        super().__init__(datasets=datasets)
+        self.shuffle_user_idx = shuffle_user_idx
+        self.user_idx_arr = None
+        self.user_idx_key = user_idx_key
+        self.user_idx_permutation = None # We share the permutation across both user and side
+        self.random_user_idx = random_user_idx
+
+        # NOTE: you cannot shuffle side without also shuffling user_idx
+        # They are shuffled jointly, i.e. we shuffle the pairs rather than independently.
+        self.shuffle_side = shuffle_side
+        self.side_arr = None
+        self.side_key = side_key
+
+        if self.shuffle_user_idx or self.random_user_idx:
+            seed = int(os.environ.get('SEED', '42'))
+            log.info(f'Generating user_idx shuffling with seed {seed}.')
+            user_idx_list = []
+            side_list = []
+            for dataset in self.datasets:
+                assert isinstance(dataset, WindowedEmgDataset)
+                user_idx_list.append(torch.full((len(dataset),), dataset.user_idx, dtype=torch.int32))
+                side_list.append(torch.full((len(dataset),), dataset.session.side, dtype=torch.int32))
+            self.user_idx_arr = torch.hstack(user_idx_list)
+            self.side_arr = torch.hstack(side_list)
+            
+            g = torch.Generator().manual_seed(seed)
+            self.user_idx_permutation = torch.randperm(len(self.user_idx_arr), generator=g)
+
+            self.user_idx_arr = [int(i) for i in self.user_idx_arr]
+            self.side_arr = [int(i) for i in self.side_arr]
+            self.user_idx_permutation = [int(i) for i in self.user_idx_permutation]
+        return  # noqa: PLR1711
+
+    def __getitem__(self, idx):
+        """Note: this will allow indexing of items greater than self.__len__()"""
+        data: dict = super().__getitem__(idx)
+        assert isinstance(data, dict)
+        data['_sample_idx'] = idx
+
+        if self.shuffle_user_idx and self.user_idx_arr is not None and self.user_idx_permutation is not None:
+            data[self.user_idx_key] = self.user_idx_arr[self.user_idx_permutation[idx]]
+            if self.shuffle_side and self.side_arr is not None:
+                data[self.side_key] = self.side_arr[self.user_idx_permutation[idx]]
+        if self.random_user_idx and self.user_idx_arr:
+            new_idx = int(torch.randint(0, len(self.user_idx_arr), ()).item())
+            data[self.user_idx_key] = self.user_idx_arr[new_idx]
+            if self.side_arr is not None:
+                data[self.side_key] = self.side_arr[new_idx]
+        return data
 
 class WindowedEmgDataModule(pl.LightningDataModule):
     def __init__(
@@ -43,6 +102,7 @@ class WindowedEmgDataModule(pl.LightningDataModule):
         skip_ik_failures: bool = False,
         normalize_per_session: bool = False,
         session_stats_path: str | None = None,
+        **kwargs,
     ) -> None:
         super().__init__()
 
@@ -65,12 +125,13 @@ class WindowedEmgDataModule(pl.LightningDataModule):
         self.normalize_per_session = normalize_per_session
         self.session_stats_path = session_stats_path
         self.session_stats = None
+        self.kwargs = kwargs
 
     def setup(self, stage: str | None = None) -> None:
         if self.session_stats_path and self.session_stats is None:
             self.session_stats = utils.load_session_stats(self.session_stats_path)
 
-        self.train_dataset = ConcatDataset(
+        self.train_dataset = IndexedConcatDataset(
             [
                 WindowedEmgDataset(
                     hdf5_path,
@@ -83,7 +144,8 @@ class WindowedEmgDataModule(pl.LightningDataModule):
                     session_stats=self.session_stats,
                 )
                 for hdf5_path in self.train_sessions
-            ]
+            ],
+            **self.kwargs,
         )
         self.val_dataset = ConcatDataset(
             [
@@ -115,12 +177,14 @@ class WindowedEmgDataModule(pl.LightningDataModule):
                 for hdf5_path in self.test_sessions
             ]
         )
+        log.info(f'{len(self.train_dataset) = }')
 
     def train_dataloader(self) -> DataLoader:
         return DataLoader(
             self.train_dataset,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
+            persistent_workers=(self.num_workers > 0),
             pin_memory=True,
             shuffle=True,
         )
@@ -130,6 +194,7 @@ class WindowedEmgDataModule(pl.LightningDataModule):
             self.val_dataset,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
+            persistent_workers=(self.num_workers > 0),
             pin_memory=True,
             shuffle=False,
         )
@@ -139,6 +204,7 @@ class WindowedEmgDataModule(pl.LightningDataModule):
             self.test_dataset,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
+            persistent_workers=(self.num_workers > 0),
             pin_memory=True,
             shuffle=False,
         )
@@ -164,6 +230,8 @@ class Emg2PoseModule(pl.LightningModule):
         parallel_tasks: bool = False,
         adaptive_low_pass_betas: Sequence[float] | None = None,
         adaptive_low_pass_freq: float = 50.0,
+        use_tram: bool = False,
+        use_domain_prediction: bool = False,
     ) -> None:
 
         super().__init__()
@@ -196,6 +264,8 @@ class Emg2PoseModule(pl.LightningModule):
         self.output_scale_schedule = output_scale_schedule or {}
         if self.output_scale_schedule.get("enabled", False):
             self._apply_output_scale_schedule(self.current_epoch)
+        self.use_tram = use_tram
+        self.use_domain_prediction = use_domain_prediction
 
     def set_joint_angle_stats(
         self, mean: torch.Tensor | list[float], std: torch.Tensor | list[float]
@@ -286,6 +356,7 @@ class Emg2PoseModule(pl.LightningModule):
                     "loss_weights": dict(task_loss_weights),
                     "pos_for_first_t": bool(task_conf.get("pos_for_first_t", False)),
                     "num_position_steps": int(task_conf.get("num_position_steps", 0)),
+                    "skip_train": task_conf.get("skip_train", False),
                 }
             )
 
@@ -351,7 +422,8 @@ class Emg2PoseModule(pl.LightningModule):
         self,
         batch: Mapping[str, torch.Tensor],
         task: Mapping[str, Any] | str | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         task_conf = self._resolve_task(task)
         return self.model.forward(
             batch,
@@ -363,6 +435,7 @@ class Emg2PoseModule(pl.LightningModule):
             task_name=task_conf.get("name"),
             pos_for_first_t=task_conf.get("pos_for_first_t", False),
             num_position_steps=task_conf.get("num_position_steps", 0),
+            **kwargs,
         )
 
     def _format_stage(self, stage: str, task_name: str) -> str:
@@ -390,8 +463,9 @@ class Emg2PoseModule(pl.LightningModule):
         task_batch["no_ik_failure"] = self.update_ik_failure_mask(
             batch["no_ik_failure"], provide_initial_pos=task["provide_initial_pos"]
         )
+
         if stage == "test" and self.adaptive_low_pass_betas:
-            preds_by_beta, targets, no_ik_failure = self.model.forward_with_adaptive_low_pass(
+            preds_by_beta, targets, no_ik_failure, aux_data = self.model.forward_with_adaptive_low_pass(
                 task_batch,
                 betas=self.adaptive_low_pass_betas,
                 freq=self.adaptive_low_pass_freq,
@@ -408,8 +482,11 @@ class Emg2PoseModule(pl.LightningModule):
                 preds_by_beta, targets, no_ik_failure, stage=stage, task=task
             )
 
-        preds, targets, no_ik_failure = self.forward(task_batch, task)
-        return self._log_metrics_and_loss(preds, targets, no_ik_failure, stage=stage, task=task)
+        if stage == "train" and task.get("skip_train", False):
+            preds, targets, no_ik_failure, aux_data = self.forward(task_batch, task, skip_computation=True)
+        else:
+            preds, targets, no_ik_failure, aux_data = self.forward(task_batch, task)
+        return self._log_metrics_and_loss(preds, targets, no_ik_failure, stage=stage, task=task, aux_data=aux_data)
 
     def _log_metrics_and_loss(
         self,
@@ -419,14 +496,36 @@ class Emg2PoseModule(pl.LightningModule):
         stage: str,
         task: Mapping[str, Any],
         suffix: str = "",
+        aux_data: dict | None = None,
     ) -> torch.Tensor:
         stage_name = self._format_stage(stage, task["name"])
         batch_size = int(preds.shape[0])
+        base_metrics = {}
+
+        # TODO: accommodate TRAM split.
+        # print(f'{self.use_tram = }, {stage = }')
+        if self.use_tram and stage == "train":
+            preds, tram_preds = preds.chunk(2, dim=1)
+            for metric in self.metrics_list:
+                base_metrics.update(metric(tram_preds, targets, no_ik_failure, stage_name))
+            base_metrics = self._append_suffix(base_metrics, suffix="_tram")
+        if self.use_domain_prediction:
+            aux_data = {} if aux_data is None else aux_data
+            domain_predictions = aux_data.get('domain_predictions', None)
+            domain_labels = aux_data.get('domain_labels', None)
+            if isinstance(domain_predictions, torch.Tensor) and isinstance(domain_labels, torch.Tensor):
+                domain_loss = torch.nn.functional.cross_entropy(domain_predictions, domain_labels)
+            else:
+                domain_loss = torch.tensor(0.0, device=preds.device)
+            base_metrics[f'{stage_name}_domain_loss'] = domain_loss
 
         # Compute metrics
-        base_metrics = {}
         for metric in self.metrics_list:
             base_metrics.update(metric(preds, targets, no_ik_failure, stage_name))
+
+        if self.use_tram and stage != "train":
+            base_metrics.update(self._append_suffix(base_metrics, suffix="_tram"))
+        
         metrics = self._append_suffix(base_metrics, suffix=suffix)
         self.log_dict(metrics, sync_dist=True, batch_size=batch_size)
         motion_sums = self._append_suffix(
@@ -568,7 +667,7 @@ class Emg2PoseModule(pl.LightningModule):
         )
         losses = []
         if stage == "test" and self.adaptive_low_pass_betas:
-            preds_all, targets_all, mask_all = self.model.forward_with_adaptive_low_pass(
+            preds_all, targets_all, mask_all, aux_data = self.model.forward_with_adaptive_low_pass(
                 stacked_batch,
                 betas=self.adaptive_low_pass_betas,
                 freq=self.adaptive_low_pass_freq,
@@ -593,7 +692,7 @@ class Emg2PoseModule(pl.LightningModule):
                 )
                 losses.append((task["task_weight"], loss))
         else:
-            preds_all, targets_all, mask_all = self.model.forward(
+            preds_all, targets_all, mask_all, aux_data = self.model.forward(
                 stacked_batch,
                 provide_initial,
                 init_dropout,
@@ -669,7 +768,8 @@ class Emg2PoseModule(pl.LightningModule):
         ]
         total_loss = sum(w * loss for w, loss in losses)
         if len(losses) > 1:
-            self.log("train_total_loss", total_loss, sync_dist=True)
+            batch_size = len(batch["emg"])
+            self.log("train_total_loss", total_loss, sync_dist=True, batch_size=batch_size)
         return total_loss
 
     def validation_step(self, batch, batch_idx) -> torch.Tensor:
@@ -681,7 +781,8 @@ class Emg2PoseModule(pl.LightningModule):
         ]
         total_loss = sum(w * loss for w, loss in losses)
         if len(losses) > 1:
-            self.log("val_total_loss", total_loss, sync_dist=True)
+            batch_size = len(batch["emg"])
+            self.log("val_total_loss", total_loss, sync_dist=True, batch_size=batch_size)
         return total_loss
 
     def test_step(
@@ -695,7 +796,8 @@ class Emg2PoseModule(pl.LightningModule):
         ]
         total_loss = sum(w * loss for w, loss in losses)
         if len(losses) > 1:
-            self.log("test_total_loss", total_loss, sync_dist=True)
+            batch_size = len(batch["emg"])
+            self.log("test_total_loss", total_loss, sync_dist=True, batch_size=batch_size)
         return total_loss
 
     def configure_optimizers(self):
@@ -754,7 +856,7 @@ class Emg2PoseModule(pl.LightningModule):
     def _collect_layer_norm_param_names(self) -> set[str]:
         names: set[str] = set()
         for module_name, module in self.named_modules():
-            if isinstance(module, nn.LayerNorm):
+            if isinstance(module, (nn.LayerNorm, UserMap)):
                 for param_name, _ in module.named_parameters(recurse=False):
                     full_name = f"{module_name}.{param_name}" if module_name else param_name
                     names.add(full_name)
